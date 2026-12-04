@@ -1,0 +1,513 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Árbol de Navidad ASCII</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;
+    background:radial-gradient(ellipse at 50% 58%,#0a1322 0%,#05080f 58%,#020307 100%)}
+  canvas{position:fixed;inset:0;width:100vw;height:100vh;display:block}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+'use strict';
+
+/* =========================================================
+   ÁRBOL DE NAVIDAD ASCII 3D
+   Línea de tiempo: crece el árbol -> guirnaldas -> bolas ->
+   luces -> estrella -> regalos -> mensaje. Siempre nieva.
+   Clic / tecla R para reiniciar la animación.
+   ========================================================= */
+
+const cv  = document.getElementById('c');
+const ctx = cv.getContext('2d');
+const FONT = 'ui-monospace,"SF Mono",Menlo,Consolas,"DejaVu Sans Mono","Liberation Mono",monospace';
+
+// ---------- Geometría del árbol ----------
+const TREE_H = 4.4, R0 = 1.62, TIERS = 6, GY = -0.45;
+const STEP = TREE_H / (TIERS + 0.9), TIERLEN = STEP * 1.9;
+const PITCH = 0.28, CP = Math.cos(PITCH), SP = Math.sin(PITCH);
+const ROT = 17.75 * Math.PI / 180;           // rad/s (≈17.75°/s)
+const YC = 1.8;                               // altura del mundo que va al centro de pantalla
+
+// ---------- Línea de tiempo (segundos) ----------
+const TL = { GROW:2.8, GAR0:3.2, GAR1:6.0, BAL0:6.0, BAL1:9.2,
+             LIG0:9.4, LIG1:12.2, STAR:12.8, GIFT0:14.5, GSTEP:0.55, MSG:19.6 };
+const MESSAGE = 'FELIZ NAVIDAD';             // <- cámbialo aquí
+
+// ---------- Luz (espacio de cámara) ----------
+const _l = Math.hypot(-0.45, 0.55, 0.70);
+const LDX = -0.45/_l, LDY = 0.55/_l, LDZ = 0.70/_l;
+const _h = Math.hypot(LDX, LDY, LDZ + 1);
+const HVX = LDX/_h, HVY = LDY/_h, HVZ = (LDZ + 1)/_h;
+
+// ---------- Paletas de caracteres ----------
+const FOL = '.:-~=+*^vxoVXW&%#@';
+const GAR = '~=*+#@';
+const BAL = '.:oO0@';
+const BOX = '%#XM@';
+const RIB = '+=&#@';
+const TRK = '|HMI#';
+const GRD = '..:.-..-:.+.';
+
+// ---------- Colores ----------
+const RED=[205,30,40], GOLD=[240,190,55], GREEN=[30,140,70], SILVER=[205,210,225], BLUE=[40,90,200];
+const WARM=[255,205,120], WHITEW=[255,240,215];
+
+// ---------- RNG ----------
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);
+  t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+const rnd = mulberry32(20261204);
+
+// ---------- Utilidades ----------
+const easeOutBack = x => { const c1=1.70158,c3=c1+1; x-=1; return 1+c3*x*x*x+c1*x*x; };
+const easeOutBounce = x => {
+  const n=7.5625,d=2.75;
+  if(x<1/d) return n*x*x;
+  if(x<2/d){x-=1.5/d;return n*x*x+0.75;}
+  if(x<2.5/d){x-=2.25/d;return n*x*x+0.9375;}
+  x-=2.625/d;return n*x*x+0.984375;
+};
+function fib(n){const a=[],ga=Math.PI*(3-Math.sqrt(5));
+  for(let i=0;i<n;i++){const y=1-2*(i+0.5)/n,r=Math.sqrt(1-y*y),t=i*ga;a.push([Math.cos(t)*r,y,Math.sin(t)*r]);}
+  return a;}
+const pk = (r,g,b)=>{r=r<0?0:r>255?255:r;g=g<0?0:g>255?255:g;b=b<0?0:b>255?255:b;return((r|0)<<16)|((g|0)<<8)|(b|0);};
+
+// ---------- Almacén de puntos 3D ----------
+const CAP = 100000;
+const X=new Float32Array(CAP),Y=new Float32Array(CAP),Z=new Float32Array(CAP);
+const OX=new Float32Array(CAP),OY=new Float32Array(CAP),OZ=new Float32Array(CAP);
+const NX=new Float32Array(CAP),NY=new Float32Array(CAP),NZ=new Float32Array(CAP);
+const SH=new Float32Array(CAP),SD=new Float32Array(CAP),TT=new Float32Array(CAP);
+const CR=new Uint8Array(CAP),CG=new Uint8Array(CAP),CB=new Uint8Array(CAP),KD=new Uint8Array(CAP);
+const GD=new Int16Array(CAP);
+let N=0, NSTATIC=0;
+/* tipos: 0 follaje,1 guirnalda,2 bola,3 luz,4 estrella,5 tronco,6 regalo,7 cinta/lazo,8 suelo */
+function add(k,x,y,z,ox,oy,oz,nx,ny,nz,col,t0,sh,gid){
+  if(N>=CAP) return;
+  const i=N++;
+  KD[i]=k;X[i]=x;Y[i]=y;Z[i]=z;OX[i]=ox;OY[i]=oy;OZ[i]=oz;NX[i]=nx;NY[i]=ny;NZ[i]=nz;
+  CR[i]=col[0];CG[i]=col[1];CB[i]=col[2];TT[i]=t0;SH[i]=sh;SD[i]=rnd();GD[i]=gid;
+}
+
+const LGX=[],LGY=[],LGZ=[],LGT=[],LGP=[];   // centros de luces (para el resplandor)
+const GT0=[];                                // instante de caída de cada regalo
+
+const Renv = y => R0*Math.pow(Math.max(0,1-y/TREE_H),0.95)+0.04;
+function foliageRad(j,u,a){
+  const fac = (j===TIERS-1)?0.97:0.6;
+  let r = Renv(j*STEP)*(1-fac*u);
+  r *= 1+0.10*Math.sin(7*a+j*2.1)+0.05*Math.sin(13*a+j*1.3)+0.025*Math.sin(29*a+j);
+  r *= 1+0.09*Math.pow(1-u,4);
+  return r;
+}
+
+function buildScene(){
+  N=0; LGX.length=LGY.length=LGZ.length=LGT.length=LGP.length=0; GT0.length=0;
+
+  // ---- Follaje ----
+  const wj=[]; let ws=0;
+  for(let j=0;j<TIERS;j++){const w=Renv(j*STEP)*TIERLEN*0.75;wj.push(w);ws+=w;}
+  for(let j=0;j<TIERS;j++){
+    const n=Math.round(19000*wj[j]/ws), rmax=Renv(j*STEP)*1.3;
+    let cnt=0;
+    while(cnt<n){
+      const u=rnd(), a=rnd()*6.2832;
+      let r=foliageRad(j,u,a);
+      if(rnd()*rmax>r) continue;
+      r*=1-0.1*rnd()*rnd();
+      const y=j*STEP+TIERLEN*u;
+      const ca=Math.cos(a), sa=Math.sin(a);
+      const cr=22+rnd()*48, cg=92+rnd()*78, cb=38+rnd()*36;
+      add(0,ca*r,y,sa*r,0,0,0,ca*0.894,0.447,sa*0.894,[cr,cg,cb],
+          0.1+(y/TREE_H)*TL.GROW,(0.55+0.45*(1-u))*(0.8+0.4*rnd()),-1);
+      cnt++;
+    }
+  }
+
+  // ---- Tronco ----
+  for(let m=0;m<650;m++){
+    const a=rnd()*6.2832, y=GY+rnd()*(0.55-GY), r=0.17*(1+0.12*Math.sin(a*5));
+    add(5,Math.cos(a)*r,y,Math.sin(a)*r,0,0,0,Math.cos(a),0,Math.sin(a),[105,66,38],0,0.8+0.4*rnd(),-1);
+  }
+
+  // ---- Guirnaldas (dos espirales) ----
+  for(let g=0;g<2;g++){
+    const col = g? [255,232,150] : [255,200,70], n=2300;
+    for(let m=0;m<n;m++){
+      const u=(m+rnd())/n;
+      let y=0.5+u*(TREE_H-1.15);
+      const a=u*Math.PI*2*4.4+g*Math.PI;
+      const j=Math.min(TIERS-1,Math.floor(y/STEP)), uu=Math.min(1,(y-j*STEP)/TIERLEN);
+      let r=foliageRad(j,uu,a)*1.04+0.02;
+      y+=(rnd()-0.5)*0.035; r+=(rnd()-0.5)*0.03;
+      const ca=Math.cos(a), sa=Math.sin(a);
+      add(1,ca*r,y,sa*r,0,0,0,ca*0.894,0.447,sa*0.894,col,
+          TL.GAR0+u*(TL.GAR1-TL.GAR0)*0.9,1,-1);
+    }
+  }
+
+  // ---- Bolas ----
+  const sph=fib(90);
+  for(let k=0;k<44;k++){
+    const j=Math.min(TIERS-1,Math.floor(Math.pow(rnd(),1.15)*TIERS));
+    const u=0.03+rnd()*0.3, a=rnd()*6.2832;
+    const r=foliageRad(j,u,a), y=j*STEP+TIERLEN*u;
+    const rad=0.06+0.05*(1-y/TREE_H);
+    const cx=Math.cos(a)*(r+rad*0.5), cz=Math.sin(a)*(r+rad*0.5), cy=y-rad*0.3;
+    const p=rnd(), col = p<0.5?RED:(p<0.78?GOLD:SILVER);
+    const t0=TL.BAL0+rnd()*(TL.BAL1-TL.BAL0);
+    for(const s of sph) add(2,cx,cy,cz,s[0]*rad,s[1]*rad,s[2]*rad,s[0],s[1],s[2],col,t0,1,-1);
+  }
+
+  // ---- Luces ----
+  for(let k=0;k<190;k++){
+    const j=Math.floor(rnd()*TIERS), u=rnd()*0.14, a=rnd()*6.2832;
+    const r=foliageRad(j,u,a)+0.03, y=j*STEP+TIERLEN*u-0.02;
+    const cx=Math.cos(a)*r, cz=Math.sin(a)*r;
+    const col=rnd()<0.8?WARM:WHITEW, t0=TL.LIG0+rnd()*(TL.LIG1-TL.LIG0), ph=rnd()*6.28;
+    const id=LGX.length; LGX.push(cx);LGY.push(y);LGZ.push(cz);LGT.push(t0);LGP.push(ph);
+    for(let q=0;q<5;q++) add(3,cx,y,cz,(rnd()-0.5)*0.05,(rnd()-0.5)*0.05,(rnd()-0.5)*0.05,0,0,1,col,t0,1,id);
+  }
+
+  // ---- Estrella ----
+  {
+    const SO=0.36, SI=0.15, SCY=TREE_H+0.23, v=[];
+    for(let i=0;i<10;i++){const ang=Math.PI/2+i*Math.PI/5, rr=(i%2)?SI:SO;v.push([Math.cos(ang)*rr,Math.sin(ang)*rr]);}
+    for(let m=0;m<900;m++){
+      const tri=Math.floor(rnd()*10), A=v[tri], B=v[(tri+1)%10];
+      const r1=Math.sqrt(rnd()), r2=rnd();
+      add(4,0,SCY,0,r1*((1-r2)*A[0]+r2*B[0]),r1*((1-r2)*A[1]+r2*B[1]),(rnd()-0.5)*0.15,0,0,1,[255,205,70],TL.STAR,1,-1);
+    }
+  }
+
+  // ---- Regalos ----
+  const GIFTS=[
+    [0.25,2.65,0.75,0.55,0.60, 0.5,RED,   GOLD  ],
+    [1.15,2.85,0.55,0.80,0.55,-0.3,GOLD,  RED   ],
+    [2.00,2.65,0.80,0.45,0.65, 0.2,GREEN, RED   ],
+    [2.95,2.90,0.60,0.60,0.60, 0.9,BLUE,  SILVER],
+    [3.90,2.65,0.70,0.70,0.55,-0.5,SILVER,RED   ],
+    [4.75,2.80,0.50,0.50,0.50, 0.3,RED,   SILVER],
+    [5.60,2.65,0.85,0.50,0.60, 1.1,GOLD,  GREEN ],
+  ];
+  GIFTS.forEach((G,g)=>{
+    const [ang,dist,w,h,d,rot,body,rib]=G;
+    const t0=TL.GIFT0+g*TL.GSTEP; GT0.push(t0);
+    const gx=Math.cos(ang)*dist, gz=Math.sin(ang)*dist, cr=Math.cos(rot), sr=Math.sin(rot);
+    const put=(kind,lx,ly,lz,nx,ny,nz,col,sh)=>
+      add(kind,gx+lx*cr+lz*sr,GY+ly,gz-lx*sr+lz*cr,0,0,0,nx*cr+nz*sr,ny,-nx*sr+nz*cr,col,t0,sh,g);
+    const areas=[w*d,h*d,h*d,w*h,w*h], sum=areas.reduce((p,c)=>p+c,0), rw=0.055;
+    const m=Math.floor(900*sum);
+    for(let q=0;q<m;q++){
+      let f=0, pick=rnd()*sum; while(f<4 && pick>areas[f]){pick-=areas[f];f++;}
+      const fa=rnd()-0.5, fb=rnd()-0.5;
+      let lx,ly,lz,nx=0,ny=0,nz=0,isRib;
+      if(f===0){lx=fa*w;ly=h;lz=fb*d;ny=1;isRib=Math.abs(lx)<rw||Math.abs(lz)<rw;}
+      else if(f===1){lx=w/2;ly=(fb+0.5)*h;lz=fa*d;nx=1;isRib=Math.abs(lz)<rw;}
+      else if(f===2){lx=-w/2;ly=(fb+0.5)*h;lz=fa*d;nx=-1;isRib=Math.abs(lz)<rw;}
+      else if(f===3){lx=fa*w;ly=(fb+0.5)*h;lz=d/2;nz=1;isRib=Math.abs(lx)<rw;}
+      else {lx=fa*w;ly=(fb+0.5)*h;lz=-d/2;nz=-1;isRib=Math.abs(lx)<rw;}
+      put(isRib?7:6,lx,ly,lz,nx,ny,nz,isRib?rib:body,1);
+    }
+    // lazo
+    for(const sg of [-1,1]) for(let q=0;q<110;q++){
+      const ph=rnd()*6.2832, rr=0.55+0.45*rnd();
+      const n=[Math.cos(ph)*0.5,0.6+Math.sin(ph)*0.4,0.6], nl=Math.hypot(n[0],n[1],n[2]);
+      put(7,sg*0.10+Math.cos(ph)*0.10*rr,h+0.065+Math.sin(ph)*0.07*rr,(rnd()-0.5)*0.05,n[0]/nl,n[1]/nl,n[2]/nl,rib,1);
+    }
+    for(const s of fib(50)) put(7,s[0]*0.045,h+0.045+s[1]*0.045,s[2]*0.045,s[0],s[1],s[2],rib,1);
+  });
+
+  NSTATIC=N;
+}
+
+/* ---------- Suelo (no gira): puntos de nieve en forma de . - : ---------- */
+function buildGround(hw){
+  N=NSTATIC;
+  const cnt=Math.floor(54*2*hw*11);
+  for(let q=0;q<cnt;q++){
+    const x=(rnd()*2-1)*hw, z=-6+rnd()*11, r=Math.hypot(x,z);
+    add(8,x,GY,z,0,0,0,0,1,0,[140,165,205],0.1+r*0.1,Math.max(0.18,1-r/9.5),-1);
+  }
+}
+
+/* ---------- Nieve que cae ---------- */
+let fx,fy,fz,fph,fsp,FN=0;
+function buildSnow(hw,hh){
+  FN=Math.floor(W*H/(cw*ch)*0.035);
+  fx=new Float32Array(FN);fy=new Float32Array(FN);fz=new Float32Array(FN);fph=new Float32Array(FN);fsp=new Float32Array(FN);
+  for(let i=0;i<FN;i++){
+    fx[i]=(rnd()*2-1)*hw; fy[i]=YC+(rnd()*2-1)*hh; fz[i]=-6+rnd()*12; fph[i]=rnd()*6.28; fsp[i]=0.45+rnd()*0.5;
+  }
+}
+
+/* ---------- Estado de pantalla ---------- */
+let W,H,DPR,S,fs,cw,ch,cols,rows,cx0,cy0,total;
+let zb,cellCh,cellCol,glow,hwWorld,hhWorld;
+const pal=new Array(32768);
+
+function resize(){
+  DPR=Math.min(2,window.devicePixelRatio||1);
+  W=window.innerWidth; H=window.innerHeight;
+  cv.width=Math.round(W*DPR); cv.height=Math.round(H*DPR);
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+  S=Math.min(0.15*H,0.125*W);
+  fs=Math.max(8,S*0.103);
+  ctx.font='bold '+fs+'px '+FONT;
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  cw=ctx.measureText('M').width; ch=Math.round(fs*1.18);
+  cols=Math.ceil(W/cw)+1; rows=Math.ceil(H/ch)+1; total=cols*rows;
+  zb=new Float32Array(total); glow=new Float32Array(total);
+  cellCol=new Int32Array(total); cellCh=new Array(total).fill(null);
+  cx0=W/2; cy0=H*0.5;
+  hwWorld=W/(2*S)+0.6; hhWorld=H/(2*S)+0.5;
+  buildGround(hwWorld); buildSnow(hwWorld,hhWorld);
+}
+
+/* ---------- Render ---------- */
+const gy=new Float32Array(16);
+let lightCount=0, letters=0;
+
+function render(t,dt){
+  zb.fill(-1e9); cellCh.fill(null); glow.fill(0);
+  const th=t*ROT, c=Math.cos(th), s=Math.sin(th);
+  for(let g=0;g<GT0.length;g++) gy[g]= t<GT0[g]?0:6*(1-easeOutBounce(Math.min(1,(t-GT0[g])/1.1)));
+
+  for(let i=0;i<N;i++){
+    const t0=TT[i]; if(t<t0) continue;
+    const k=KD[i], age=t-t0;
+    let x=X[i],y=Y[i],z=Z[i];
+    if(k===2||k===3||k===4){const g=age<0.55?easeOutBack(age/0.55):1;x+=OX[i]*g;y+=OY[i]*g;z+=OZ[i]*g;}
+    else if(k===6||k===7){y+=gy[GD[i]];}
+    let rx,rz;
+    if(k===8){rx=x;rz=z;} else {rx=x*c+z*s; rz=-x*s+z*c;}
+    const ys=y*CP-rz*SP, dp=y*SP+rz*CP;
+    const px=cx0+rx*S, py=cy0-(ys-YC)*S;
+    if(px<0||py<0) continue;
+    const col=(px/cw)|0, row=(py/ch)|0;
+    if(col>=cols||row>=rows) continue;
+    const idx=row*cols+col;
+    if(dp<=zb[idx]) continue;
+
+    // normal en espacio de cámara + luz difusa
+    const nx=NX[i],ny=NY[i],nz=NZ[i];
+    const rnx=nx*c+nz*s, rnz=-nx*s+nz*c;
+    const vny=ny*CP-rnz*SP, vnz=ny*SP+rnz*CP;
+    const diff=Math.max(0,rnx*LDX+vny*LDY+vnz*LDZ);
+
+    let chr,pr,pg,pb;
+    switch(k){
+      case 0:{
+        let b=(0.26+0.74*diff)*SH[i]; if(b>1)b=1;
+        let f;
+        if(age<0.3){chr='*';f=1.45;}
+        else{chr=FOL[(Math.min(0.999,Math.max(0,b*0.95+(SD[i]-0.5)*0.4))*FOL.length)|0];f=0.32+0.95*b;}
+        pr=CR[i]*f;pg=CG[i]*f;pb=CB[i]*f;
+        if(b>0.8){pr+=(b-0.8)*160;pg+=(b-0.8)*100;}
+        break;}
+      case 1:{
+        const tw=0.5+0.5*Math.sin(t*5+SD[i]*40);
+        let b=0.5+0.4*diff+0.35*tw*tw; if(age<0.4)b=1.2;
+        chr=GAR[(Math.min(0.999,b*0.8)*GAR.length)|0];
+        const f=Math.min(1.25,b);
+        pr=CR[i]*f;pg=CG[i]*f;pb=CB[i]*f;
+        break;}
+      case 2:{
+        const spec=Math.pow(Math.max(0,rnx*HVX+vny*HVY+vnz*HVZ),28);
+        let b=0.22+0.7*diff+1.0*spec;
+        if(age<0.4){chr='*';b=1.2;}
+        else chr=BAL[(Math.min(0.999,b)*BAL.length)|0];
+        const f=0.25+0.9*diff;
+        pr=CR[i]*f+spec*230;pg=CG[i]*f+spec*230;pb=CB[i]*f+spec*230;
+        if(age<0.4){pr+=80;pg+=80;pb+=80;}
+        break;}
+      case 3:{
+        const tw=0.5+0.5*Math.sin(t*3+LGP[GD[i]]);
+        const it=0.55+0.45*tw;
+        chr=age<0.35?'*':(it>0.82?'@':(it>0.64?'*':'+'));
+        pr=CR[i]*it*1.05;pg=CG[i]*it*1.05;pb=CB[i]*it*1.05;
+        break;}
+      case 4:{
+        const b=0.85+0.15*Math.sin(t*4+SD[i]*10);
+        chr=age<0.5?'*':'@#%&'[(SD[i]*4)|0];
+        pr=CR[i]*b;pg=CG[i]*b;pb=CB[i]*b;
+        if(age<0.6){pr=255;pg=240;pb=190;}
+        break;}
+      case 5:{
+        const b=0.25+0.75*diff;
+        chr=TRK[(SD[i]*TRK.length)|0];
+        const f=0.4+b*0.9; pr=CR[i]*f;pg=CG[i]*f;pb=CB[i]*f;
+        break;}
+      case 6:{
+        const b=0.3+0.7*diff;
+        chr=BOX[(Math.min(0.999,b*0.85+(SD[i]-0.5)*0.25)*BOX.length)|0];
+        const f=0.35+0.85*b; pr=CR[i]*f;pg=CG[i]*f;pb=CB[i]*f;
+        break;}
+      case 7:{
+        const b=0.35+0.7*diff;
+        chr=RIB[(Math.min(0.999,b*0.9+(SD[i]-0.5)*0.2)*RIB.length)|0];
+        const f=0.45+0.8*b; pr=CR[i]*f;pg=CG[i]*f;pb=CB[i]*f;
+        break;}
+      default:{ // suelo
+        const tw=Math.sin(t*1.7+SD[i]*60);
+        let b=SH[i]*(0.5+0.35*tw);
+        if(SD[i]>0.97&&tw>0.7){chr='*';b=1;}
+        else chr=GRD[(SD[i]*GRD.length)|0];
+        const f=Math.min(1,age*2)*b; pr=CR[i]*f;pg=CG[i]*f;pb=CB[i]*f;
+      }
+    }
+    zb[idx]=dp; cellCh[idx]=chr; cellCol[idx]=pk(pr,pg,pb);
+  }
+
+  // ---- Resplandor de las luces ----
+  lightCount=0;
+  for(let l=0;l<LGX.length;l++){
+    if(t<LGT[l]) continue;
+    lightCount++;
+    const x=LGX[l],y=LGY[l],z=LGZ[l];
+    const rx=x*c+z*s, rz=-x*s+z*c;
+    const ys=y*CP-rz*SP, dp=y*SP+rz*CP;
+    const px=cx0+rx*S, py=cy0-(ys-YC)*S;
+    if(px<0||py<0) continue;
+    const col=(px/cw)|0, row=(py/ch)|0;
+    if(col>=cols||row>=rows) continue;
+    if(dp<zb[row*cols+col]-0.06) continue;
+    const w=0.35+0.45*(0.5+0.5*Math.sin(t*3+LGP[l]));
+    for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){
+      const cc=col+dx, rr=row+dy;
+      if(cc<0||cc>=cols||rr<0||rr>=rows) continue;
+      glow[rr*cols+cc]+=w*((dx||dy)?0.45:1);
+    }
+  }
+
+  // ---- Nieve ----
+  const yTop=YC+hhWorld, yBot=YC-hhWorld;
+  for(let i=0;i<FN;i++){
+    fy[i]-=dt*(fsp[i]+(fz[i]+6)*0.03);
+    fx[i]+=Math.sin(t*0.8+fph[i])*0.12*dt+0.03*dt;
+    if(fy[i]<yBot){fy[i]=yTop;fx[i]=(rnd()*2-1)*hwWorld;}
+    if(fx[i]>hwWorld) fx[i]=-hwWorld;
+    const px=cx0+fx[i]*S, py=cy0-(fy[i]-YC)*S;
+    if(px<0||py<0) continue;
+    const col=(px/cw)|0, row=(py/ch)|0;
+    if(col>=cols||row>=rows) continue;
+    const idx=row*cols+col;
+    if(fz[i]<=zb[idx]) continue;
+    const d=(fz[i]+6)/12;
+    const tw=0.75+0.25*Math.sin(t*4+fph[i]*9);
+    const f=(0.5+0.5*d)*tw, v=235*f;
+    cellCh[idx]=fz[i]>2.6?'*':(fz[i]>-0.5?'+':'.');
+    cellCol[idx]=pk(v,v+8,v+20);
+  }
+
+  // ---- Destellos de la estrella ----
+  const sc=(cx0/cw)|0, sr=((cy0-((TREE_H+0.23)*CP-YC)*S)/ch)|0;
+  const put=(cc,rr,chr,r,g,b)=>{
+    if(cc<0||cc>=cols||rr<0||rr>=rows) return;
+    const idx=rr*cols+cc; cellCh[idx]=chr; cellCol[idx]=pk(r,g,b);
+  };
+  const sa=t-TL.STAR;
+  if(sa>0){
+    if(sa<1.8){
+      const L=Math.floor(sa*16), fd=1-sa/1.8;
+      const dirs=[[1,0,'-'],[-1,0,'-'],[0,1,'|'],[0,-1,'|'],[2,1,'\\'],[-2,-1,'\\'],[2,-1,'/'],[-2,1,'/']];
+      for(const [dx,dy,chh] of dirs){
+        for(let k=1;k<=L;k++){
+          const cc=dx===0?sc:sc+dx*k, rr=dy===0?sr:(dx===0?sr+dy*((k*0.55)|0):sr+dy*k);
+          const head=(k===L);
+          put(cc,rr,head?'*':chh,255*fd+20,(215*fd)+20,(110*fd)+10);
+        }
+      }
+    }
+    // destello continuo
+    const pulse=0.55+0.45*Math.sin(t*3);
+    for(let q=0;q<6;q++){
+      const ang=q*1.047+t*0.6, rr=2+1.2*Math.sin(t*2.3+q*1.7);
+      put(sc+((Math.cos(ang)*rr*2)|0),sr+((Math.sin(ang)*rr)|0),'+*.'[q%3],255*pulse,205*pulse,110*pulse);
+    }
+    if(sa>0.3){
+      for(let k=1;k<=2;k++){
+        put(sc+k*2,sr,'-',255*pulse,215*pulse,120*pulse);put(sc-k*2,sr,'-',255*pulse,215*pulse,120*pulse);
+        put(sc,sr+k,'|',255*pulse,215*pulse,120*pulse);put(sc,sr-k,'|',255*pulse,215*pulse,120*pulse);
+      }
+    }
+  }
+
+  // ---- Mensaje ----
+  if(t>TL.MSG){
+    const txt=MESSAGE.split('').join(' ');
+    const shown=Math.min(txt.length,Math.floor((t-TL.MSG)*11));
+    const c0=((cols-txt.length)/2)|0, rr=rows-4;
+    const cl=[[235,50,55],[250,200,70],[70,200,110]];
+    for(let q=0;q<shown;q++){
+      if(txt[q]===' ') continue;
+      const k=cl[(q>>1)%3], fl=0.85+0.15*Math.sin(t*4+q);
+      put(c0+q,rr,txt[q],k[0]*fl,k[1]*fl,k[2]*fl);
+    }
+  }
+
+  // ---- Dibujo ----
+  ctx.clearRect(0,0,W,H);
+  ctx.font='bold '+fs+'px '+FONT; ctx.textAlign='center'; ctx.textBaseline='middle';
+  let cnt=0, lastKey=-1;
+  for(let idx=0;idx<total;idx++){
+    let chr=cellCh[idx], v=cellCol[idx];
+    const gl=glow[idx];
+    if(chr===null){
+      if(gl>0.55){chr=gl>0.9?':':'.';v=pk(150*gl,110*gl,50*gl);} else continue;
+    } else {
+      cnt++;
+      if(gl>0.01){
+        const m=Math.min(0.5,gl*0.5);
+        const r=(v>>16)&255,g=(v>>8)&255,b=v&255;
+        v=pk(r+(255-r)*m,g+(200-g)*m,b+(110-b)*m);
+      }
+    }
+    const key=(((v>>16)&255)>>3)<<10|(((v>>8)&255)>>3)<<5|((v&255)>>3);
+    if(key!==lastKey){
+      let p=pal[key];
+      if(!p){p='rgb('+(((key>>10)&31)<<3|4)+','+(((key>>5)&31)<<3|4)+','+((key&31)<<3|4)+')';pal[key]=p;}
+      ctx.fillStyle=p; lastKey=key;
+    }
+    const row=(idx/cols)|0;
+    ctx.fillText(chr,(idx-row*cols+0.5)*cw,(row+0.5)*ch);
+  }
+  letters=cnt;
+
+  // ---- HUD ----
+  ctx.font='12px '+FONT; ctx.textAlign='left'; ctx.textBaseline='alphabetic';
+  ctx.fillStyle='rgba(185,195,210,0.55)';
+  ctx.fillText('ascii christmas tree',20,H-52);
+  ctx.fillText('rotation '+(((th*180/Math.PI)%360)).toFixed(2)+'\u00B0',20,H-34);
+  ctx.fillText('lights '+lightCount,150,H-34);
+  ctx.fillText('letters '+letters.toLocaleString('en-US'),20,H-16);
+  ctx.textAlign='right';
+  ctx.fillStyle='rgba(235,190,70,0.9)'; ctx.fillText('\u25CF',W-96,26);
+  ctx.fillStyle='rgba(205,210,220,0.75)';
+  ctx.fillText('t '+(t<10?'0':'')+t.toFixed(2)+'s',W-20,26);
+}
+
+/* ---------- Arranque ---------- */
+let tNow=0, last=performance.now();
+function loop(now){
+  let dt=(now-last)/1000; last=now; if(dt>0.1) dt=0.1;
+  tNow+=dt; render(tNow,dt);
+  requestAnimationFrame(loop);
+}
+function restart(){ tNow=0; }
+window.addEventListener('resize',resize);
+window.addEventListener('click',restart);
+window.addEventListener('keydown',e=>{ if(e.key==='r'||e.key==='R') restart(); });
+
+buildScene();
+resize();
+requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
